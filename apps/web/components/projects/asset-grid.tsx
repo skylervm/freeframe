@@ -177,7 +177,7 @@ export function AssetGrid({
       result.sort((a, b) => {
         let cmp = 0
         if (sortKey === 'date') {
-          cmp = new Date(a.updated_at).getTime() - new Date(b.updated_at).getTime()
+          cmp = new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
         } else if (sortKey === 'name') {
           cmp = a.name.localeCompare(b.name)
         } else if (sortKey === 'status') {

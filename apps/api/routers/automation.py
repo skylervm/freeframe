@@ -18,6 +18,7 @@ from ..models.asset import Asset, AssetVersion, MediaFile, ProcessingStatus
 from ..models.activity import ActivityLog
 from ..models.automation_token import ProjectAutomationToken
 from ..models.project import AutomationBootstrapRequest, AutomationBootstrapRenewal, Project, ProjectMember, ProjectRole, ProjectType
+from ..models.project_folder import ProjectFolderScope
 from ..models.trash import TrashEntityType, TrashOperation
 from ..models.user import User, UserStatus
 from ..services.dropbox import validate_dropbox_url
@@ -36,6 +37,7 @@ from ..schemas.upload import (
     PresignPartResponse,
 )
 from . import upload
+from .project_folders import _get_folder, _lock_workspace, _require_folder_editor
 
 
 router = APIRouter(prefix="/automation", tags=["automation"])
@@ -80,6 +82,9 @@ def _request_fingerprint(body: InitiateUploadRequest) -> str:
 
 def _bootstrap_fingerprint(body: BootstrapProjectCreate) -> str:
     payload = {"name": body.name, "description": body.description, "token_id": str(body.token_id), "token_secret_hash": body.token_secret_hash}
+    # Only present when set, so a retry of a request stored before folder_id existed still matches.
+    if body.folder_id is not None:
+        payload["folder_id"] = str(body.folder_id)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -124,7 +129,16 @@ def bootstrap_project(
         token = db.query(ProjectAutomationToken).filter(ProjectAutomationToken.id == existing.token_id, ProjectAutomationToken.deleted_at.is_(None)).first()
         if not project or not token:
             raise HTTPException(status_code=409, detail="Previous bootstrap request is no longer usable")
-        return BootstrapProjectResponse(project_id=project.id, project_name=project.name, token_id=token.id, token_expires_at=token.expires_at)
+        return BootstrapProjectResponse(project_id=project.id, project_name=project.name, token_id=token.id, token_expires_at=token.expires_at, project_folder_id=project.project_folder_id)
+
+    if body.folder_id is not None:
+        # Same rule as moving a project into a folder. The workspace lock comes before the
+        # owner row lock, the same order the folder routes use.
+        _lock_workspace(db)
+        folder = _get_folder(db, body.folder_id)
+        if folder.scope == ProjectFolderScope.personal:
+            raise HTTPException(status_code=400, detail="Personal folders cannot grant project access")
+        _require_folder_editor(db, folder, actor.user)
 
     # Locking the configured owner makes the durable daily ceiling safe even if Redis is unavailable.
     owner = db.query(User).populate_existing().with_for_update().filter(
@@ -143,7 +157,14 @@ def bootstrap_project(
         raise HTTPException(status_code=429, detail="Daily bootstrap project limit reached")
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.automation_bootstrap_token_lifetime_hours)
-    project = Project(name=body.name, description=body.description, project_type=ProjectType.personal, created_by=actor.user.id, is_public=False)
+    project = Project(
+        name=body.name,
+        description=body.description,
+        project_type=ProjectType.personal,
+        created_by=actor.user.id,
+        is_public=False,
+        project_folder_id=body.folder_id,
+    )
     db.add(project)
     db.flush()
     db.add(ProjectMember(project_id=project.id, user_id=actor.user.id, role=ProjectRole.owner))
@@ -159,9 +180,9 @@ def bootstrap_project(
     )
     db.add(token)
     db.add(AutomationBootstrapRequest(idempotency_key=key, request_fingerprint=fingerprint, project_id=project.id, token_id=token.id, owner_id=actor.user.id))
-    db.add(ActivityLog(project_id=project.id, user_id=actor.user.id, action="automation_bootstrap_project_created", payload={"request_id": key, "token_id": str(token.id)}))
+    db.add(ActivityLog(project_id=project.id, user_id=actor.user.id, action="automation_bootstrap_project_created", payload={"request_id": key, "token_id": str(token.id), **({"folder_id": str(body.folder_id)} if body.folder_id else {})}))
     db.commit()
-    return BootstrapProjectResponse(project_id=project.id, project_name=project.name, token_id=token.id, token_expires_at=expires_at)
+    return BootstrapProjectResponse(project_id=project.id, project_name=project.name, token_id=token.id, token_expires_at=expires_at, project_folder_id=project.project_folder_id)
 
 
 @router.post(

@@ -223,7 +223,8 @@ function ReviewScreenInner({ projectId }: { projectId: string }) {
 
   const openVersionUpload = () => versionFileInputRef.current?.click()
 
-  const sortedVersions = [...versions].sort((a, b) => a.version_number - b.version_number)
+  // Newest first for the menu; the latest version is the first entry.
+  const sortedVersions = [...versions].sort((a, b) => b.version_number - a.version_number)
 
   // Keyboard navigation for prev/next asset
   useEffect(() => {
@@ -488,7 +489,7 @@ function ReviewScreenInner({ projectId }: { projectId: string }) {
             }}
           />
           <div className="hidden md:block">
-            <VersionSwitcher versions={versions} />
+            <VersionSwitcher versions={versions} newestFirst />
           </div>
           {asset && canCompare(asset.asset_type, versions) && (
             <button
@@ -558,7 +559,7 @@ function ReviewScreenInner({ projectId }: { projectId: string }) {
                 )}
                 <DropdownMenu.Sub>
                   <DropdownMenu.SubTrigger className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-sm text-text-secondary outline-none transition-colors hover:bg-bg-hover hover:text-text-primary data-[highlighted]:bg-bg-hover">
-                    Version v{currentVersion?.version_number ?? sortedVersions.at(-1)?.version_number ?? 1}
+                    Version v{currentVersion?.version_number ?? sortedVersions[0]?.version_number ?? 1}
                     <ChevronRight className="h-4 w-4" />
                   </DropdownMenu.SubTrigger>
                   <DropdownMenu.Portal>

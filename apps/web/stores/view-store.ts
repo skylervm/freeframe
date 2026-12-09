@@ -72,6 +72,18 @@ export const useViewStore = create<ViewStore>()(
       toggleRightPanel: () =>
         set((s) => ({ rightPanelOpen: !s.rightPanelOpen })),
     }),
-    { name: 'freeframe-view-settings' },
+    {
+      name: 'freeframe-view-settings',
+      // Version 1 makes newest-first the default. Reset a sort saved before then once;
+      // a sort chosen after that is kept.
+      version: 1,
+      migrate: (persistedState, version) => {
+        const saved = (persistedState ?? {}) as Partial<ViewSettings>
+        if (version < 1) {
+          return { ...saved, sortKey: 'date', sortDirection: 'desc' }
+        }
+        return saved
+      },
+    },
   ),
 )
