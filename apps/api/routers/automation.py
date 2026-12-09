@@ -2,6 +2,7 @@
 import uuid
 import hashlib
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
@@ -39,6 +40,8 @@ from ..schemas.upload import (
 from . import upload
 from .project_folders import _get_folder, _lock_workspace, _require_folder_editor
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/automation", tags=["automation"])
 
@@ -93,6 +96,22 @@ def _bootstrap_adopt_fingerprint(project_id: uuid.UUID, body: BootstrapProjectAd
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _bootstrap_allowed_folder_ids() -> set[uuid.UUID]:
+    """Parse the operator's folder allowlist; a malformed entry is skipped, never a request error."""
+    allowed: set[uuid.UUID] = set()
+    for entry in settings.automation_bootstrap_allowed_folder_ids.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            allowed.add(uuid.UUID(entry))
+        except ValueError:
+            # Skipped so the check stays closed; named so an operator typo is not a silent 403.
+            logger.warning("ignoring malformed AUTOMATION_BOOTSTRAP_ALLOWED_FOLDER_IDS entry: %r", entry)
+            continue
+    return allowed
+
+
 def _bootstrap_lock(db: Session, key: str) -> None:
     lock_key = int.from_bytes(hashlib.sha256(f"bootstrap:{key}".encode()).digest()[:8], "big", signed=True)
     db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
@@ -132,6 +151,11 @@ def bootstrap_project(
         return BootstrapProjectResponse(project_id=project.id, project_name=project.name, token_id=token.id, token_expires_at=token.expires_at, project_folder_id=project.project_folder_id)
 
     if body.folder_id is not None:
+        # Checked before any folder lookup, so a leaked bootstrap credential can only reach
+        # folders the operator listed, and cannot probe which folders exist or are personal.
+        if body.folder_id not in _bootstrap_allowed_folder_ids():
+            logger.warning("bootstrap folder refused: owner=%s folder=%s", actor.user.id, body.folder_id)
+            raise HTTPException(status_code=403, detail="Folder is not enabled for bootstrap")
         # Same rule as moving a project into a folder. The workspace lock comes before the
         # owner row lock, the same order the folder routes use.
         _lock_workspace(db)

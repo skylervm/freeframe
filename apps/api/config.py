@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     automation_bootstrap_max_renewals_per_day: int = 3
     automation_bootstrap_max_file_bytes: int = 20 * 1024 * 1024 * 1024
     automation_bootstrap_max_total_upload_bytes: int = 100 * 1024 * 1024 * 1024
+    # Comma-separated folder UUIDs a bootstrap-created project may be placed in.
+    # Default empty = bootstrap cannot target any folder (requests without a
+    # folder_id are unaffected). Malformed entries are ignored.
+    automation_bootstrap_allowed_folder_ids: str = ""
 
     # Maximum size (bytes) for a single uploaded file. 0 = unlimited (no per-file cap).
     # Note: S3 multipart still caps effective size at ~10,000 parts x chunk size.

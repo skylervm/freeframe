@@ -267,6 +267,7 @@ All environment variables are documented in [`.env.example`](../.env.example). K
 | `AUTOMATION_BOOTSTRAP_MAX_RENEWALS_PER_DAY` | Durable ceiling on token renewals per project | `3` |
 | `AUTOMATION_BOOTSTRAP_MAX_FILE_BYTES` | Maximum size of one bootstrap-token upload | `21474836480` |
 | `AUTOMATION_BOOTSTRAP_MAX_TOTAL_UPLOAD_BYTES` | Total reserved upload capacity for one bootstrap token | `107374182400` |
+| `AUTOMATION_BOOTSTRAP_ALLOWED_FOLDER_IDS` | Comma-separated folder UUIDs a bootstrap-created project may be placed in (`folder_id`); any other folder gets 403. Whitespace is ignored and malformed entries are skipped with a log warning | (empty = no folder may be targeted) |
 | `DOMAIN` | Your domain for auto SSL | (optional) |
 | `ACME_EMAIL` | Email for Let's Encrypt notifications | (optional) |
 | `MAIL_PROVIDER` | `smtp` or `ses` | `smtp` |
