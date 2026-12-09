@@ -891,6 +891,10 @@ def _bootstrap_body(folder_id=None):
     return BootstrapProjectCreate(name="Program Radio EP5", token_id=uuid.uuid4(), token_secret_hash="a" * 64, folder_id=folder_id)
 
 
+def _allow_bootstrap_folders(monkeypatch, value):
+    monkeypatch.setattr(automation_module.settings, "automation_bootstrap_allowed_folder_ids", value)
+
+
 def test_bootstrap_fingerprint_without_folder_matches_requests_stored_before_folder_id():
     body = _bootstrap_body()
     legacy_payload = {"name": body.name, "description": body.description, "token_id": str(body.token_id), "token_secret_hash": "a" * 64}
@@ -906,6 +910,7 @@ def test_bootstrap_without_folder_leaves_project_unfiled_and_never_reads_folders
     actor = _bootstrap_actor()
     _configure_bootstrap_create(mock_db, actor, folder=None)
     _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, "")
 
     automation_module.bootstrap_project(_bootstrap_body(), uuid.uuid4(), mock_db, actor)
 
@@ -921,6 +926,7 @@ def test_bootstrap_creates_the_project_inside_a_folder_the_owner_can_edit(mock_d
     folder = _bootstrap_folder(owner_id=actor.user.id)
     _configure_bootstrap_create(mock_db, actor, folder)
     _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(folder.id))
 
     response = automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
 
@@ -941,6 +947,7 @@ def test_bootstrap_rejects_a_folder_the_owner_cannot_edit_without_creating_anyth
     folder = _bootstrap_folder(owner_id=uuid.uuid4(), scope=ProjectFolderScope.shared)
     _configure_bootstrap_create(mock_db, actor, folder)
     _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(folder.id))
 
     with pytest.raises(HTTPException) as error:
         automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
@@ -957,6 +964,7 @@ def test_bootstrap_rejects_a_personal_folder_without_creating_anything(mock_db, 
     folder = _bootstrap_folder(owner_id=actor.user.id, scope=ProjectFolderScope.personal)
     _configure_bootstrap_create(mock_db, actor, folder)
     _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(folder.id))
 
     with pytest.raises(HTTPException) as error:
         automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
@@ -968,11 +976,13 @@ def test_bootstrap_rejects_a_personal_folder_without_creating_anything(mock_db, 
 
 def test_bootstrap_rejects_a_missing_folder_without_creating_anything(mock_db, monkeypatch):
     actor = _bootstrap_actor()
+    missing_folder_id = uuid.uuid4()
     _configure_bootstrap_create(mock_db, actor, folder=None)
     _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(missing_folder_id))
 
     with pytest.raises(HTTPException) as error:
-        automation_module.bootstrap_project(_bootstrap_body(uuid.uuid4()), uuid.uuid4(), mock_db, actor)
+        automation_module.bootstrap_project(_bootstrap_body(missing_folder_id), uuid.uuid4(), mock_db, actor)
 
     assert error.value.status_code == 404
     assert not mock_db.add.called
@@ -989,6 +999,8 @@ def test_bootstrap_replay_with_the_same_folder_returns_the_same_project(mock_db,
     token = MagicMock(id=body.token_id, expires_at="2026-09-07T00:00:00Z")
     mock_db.first.side_effect = [existing, project, token]
     _configure_bootstrap_settings(monkeypatch)
+    # Replays return the stored project even after its folder leaves the allowlist.
+    _allow_bootstrap_folders(monkeypatch, "")
 
     response = automation_module.bootstrap_project(body, uuid.uuid4(), mock_db, actor)
 
@@ -1004,9 +1016,99 @@ def test_bootstrap_rejects_the_same_key_with_a_different_folder(mock_db, monkeyp
     retry = first.model_copy(update={"folder_id": uuid.uuid4()})
     mock_db.first.return_value = MagicMock(request_fingerprint=automation_module._bootstrap_fingerprint(first))
     _configure_bootstrap_settings(monkeypatch)
+    monkeypatch.setattr(automation_module.settings, "automation_bootstrap_allowed_folder_ids", "")
 
     with pytest.raises(HTTPException) as error:
         automation_module.bootstrap_project(retry, uuid.uuid4(), mock_db, actor)
 
     assert error.value.status_code == 409
     assert not mock_db.add.called
+
+
+def _assert_folder_rejected_before_lookup(mock_db, error):
+    from apps.api.models.project_folder import ProjectFolder
+    from apps.api.models.workspace import Workspace
+
+    assert error.value.status_code == 403
+    assert error.value.detail == "Folder is not enabled for bootstrap"
+    queried = [call.args[0] for call in mock_db.query.call_args_list if call.args]
+    assert ProjectFolder not in queried
+    assert Workspace not in queried
+    assert not mock_db.add.called
+    assert not mock_db.commit.called
+
+
+def test_bootstrap_rejects_every_folder_when_the_allowlist_is_empty(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    folder = _bootstrap_folder(owner_id=actor.user.id)
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, "")
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
+
+    _assert_folder_rejected_before_lookup(mock_db, error)
+
+
+@pytest.mark.parametrize("folder_kind", ["editable", "missing", "personal"])
+def test_bootstrap_rejects_an_unlisted_folder_the_same_way_whatever_it_is(mock_db, monkeypatch, folder_kind):
+    from apps.api.models.project_folder import ProjectFolderScope
+
+    actor = _bootstrap_actor()
+    folder = {
+        "editable": _bootstrap_folder(owner_id=actor.user.id),
+        "missing": None,
+        "personal": _bootstrap_folder(owner_id=actor.user.id, scope=ProjectFolderScope.personal),
+    }[folder_kind]
+    requested_id = folder.id if folder else uuid.uuid4()
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(uuid.uuid4()))
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(_bootstrap_body(requested_id), uuid.uuid4(), mock_db, actor)
+
+    _assert_folder_rejected_before_lookup(mock_db, error)
+
+
+def test_bootstrap_allowlist_ignores_whitespace_and_malformed_entries(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    folder = _bootstrap_folder(owner_id=actor.user.id)
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, f" not-a-uuid , {str(folder.id).upper()} ,, ")
+
+    response = automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
+
+    assert response.project_folder_id == folder.id
+    assert mock_db.commit.called
+
+
+def test_bootstrap_allowlisted_folder_still_requires_folder_editor_access(mock_db, monkeypatch):
+    from apps.api.models.project_folder import ProjectFolderScope
+
+    actor = _bootstrap_actor()
+    folder = _bootstrap_folder(owner_id=uuid.uuid4(), scope=ProjectFolderScope.shared)
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(folder.id))
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
+
+    assert error.value.status_code == 403
+    assert error.value.detail == "Folder editor access required"
+    assert not mock_db.add.called
+
+
+def test_bootstrap_without_folder_is_unaffected_by_a_set_allowlist(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    _configure_bootstrap_create(mock_db, actor, folder=None)
+    _configure_bootstrap_settings(monkeypatch)
+    _allow_bootstrap_folders(monkeypatch, str(uuid.uuid4()))
+
+    response = automation_module.bootstrap_project(_bootstrap_body(), uuid.uuid4(), mock_db, actor)
+
+    assert response.project_folder_id is None
+    assert mock_db.commit.called
