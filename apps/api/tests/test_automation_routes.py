@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from apps.api.models.trash import TrashEntityType
 import hashlib
+import json
 from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
@@ -50,6 +51,7 @@ def test_bootstrap_replay_returns_the_same_project_and_token(mock_db, monkeypatc
     existing = MagicMock(request_fingerprint=automation_module._bootstrap_fingerprint(body))
     project = MagicMock(id=uuid.uuid4())
     project.name = body.name
+    project.project_folder_id = None
     token = MagicMock(id=body.token_id, expires_at="2026-09-07T00:00:00Z")
     mock_db.first.side_effect = [existing, project, token]
     monkeypatch.setattr(automation_module.settings, "automation_bootstrap_max_projects_per_day", 3)
@@ -853,3 +855,158 @@ def test_automation_dropbox_link_accepts_explicit_null():
     body = automation_module.AutomationDropboxLinkRequest(dropbox_url=None)
 
     assert body.dropbox_url is None
+
+
+def _bootstrap_folder(owner_id, scope=None):
+    from apps.api.models.project_folder import ProjectFolderScope
+
+    folder = MagicMock(id=uuid.uuid4(), parent_id=None, owner_id=owner_id, is_private=False)
+    folder.scope = scope or ProjectFolderScope.workspace
+    return folder
+
+
+def _configure_bootstrap_create(mock_db, actor, folder):
+    from apps.api.models.project_folder import ProjectFolder, ProjectFolderShare
+    from apps.api.models.user import User
+    from apps.api.models.workspace import WorkspaceMember
+
+    configure_first_results(mock_db, {
+        automation_module.AutomationBootstrapRequest: None,
+        ProjectFolder: folder,
+        ProjectFolderShare: None,
+        WorkspaceMember: None,
+        User: actor.user,
+    })
+    mock_db.count.return_value = 0
+
+    def assign_project_id():
+        for call in mock_db.add.call_args_list:
+            if isinstance(call.args[0], automation_module.Project) and call.args[0].id is None:
+                call.args[0].id = uuid.uuid4()
+
+    mock_db.flush.side_effect = assign_project_id
+
+
+def _bootstrap_body(folder_id=None):
+    return BootstrapProjectCreate(name="Program Radio EP5", token_id=uuid.uuid4(), token_secret_hash="a" * 64, folder_id=folder_id)
+
+
+def test_bootstrap_fingerprint_without_folder_matches_requests_stored_before_folder_id():
+    body = _bootstrap_body()
+    legacy_payload = {"name": body.name, "description": body.description, "token_id": str(body.token_id), "token_secret_hash": "a" * 64}
+    legacy = hashlib.sha256(json.dumps(legacy_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    assert automation_module._bootstrap_fingerprint(body) == legacy
+    assert automation_module._bootstrap_fingerprint(_bootstrap_body(uuid.uuid4())) != legacy
+
+
+def test_bootstrap_without_folder_leaves_project_unfiled_and_never_reads_folders(mock_db, monkeypatch):
+    from apps.api.models.project_folder import ProjectFolder
+
+    actor = _bootstrap_actor()
+    _configure_bootstrap_create(mock_db, actor, folder=None)
+    _configure_bootstrap_settings(monkeypatch)
+
+    automation_module.bootstrap_project(_bootstrap_body(), uuid.uuid4(), mock_db, actor)
+
+    added = [call.args[0] for call in mock_db.add.call_args_list]
+    project = next(item for item in added if isinstance(item, automation_module.Project))
+    assert project.project_folder_id is None
+    assert ProjectFolder not in [call.args[0] for call in mock_db.query.call_args_list if call.args]
+    assert mock_db.commit.called
+
+
+def test_bootstrap_creates_the_project_inside_a_folder_the_owner_can_edit(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    folder = _bootstrap_folder(owner_id=actor.user.id)
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+
+    response = automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
+
+    added = [call.args[0] for call in mock_db.add.call_args_list]
+    project = next(item for item in added if isinstance(item, automation_module.Project))
+    assert project.project_folder_id == folder.id
+    assert response.project_folder_id == folder.id
+    activity = next(item for item in added if isinstance(item, automation_module.ActivityLog))
+    assert activity.payload["folder_id"] == str(folder.id)
+    assert response.project_name == "Program Radio EP5"
+    assert mock_db.commit.called
+
+
+def test_bootstrap_rejects_a_folder_the_owner_cannot_edit_without_creating_anything(mock_db, monkeypatch):
+    from apps.api.models.project_folder import ProjectFolderScope
+
+    actor = _bootstrap_actor()
+    folder = _bootstrap_folder(owner_id=uuid.uuid4(), scope=ProjectFolderScope.shared)
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
+
+    assert error.value.status_code == 403
+    assert not mock_db.add.called
+    assert not mock_db.commit.called
+
+
+def test_bootstrap_rejects_a_personal_folder_without_creating_anything(mock_db, monkeypatch):
+    from apps.api.models.project_folder import ProjectFolderScope
+
+    actor = _bootstrap_actor()
+    folder = _bootstrap_folder(owner_id=actor.user.id, scope=ProjectFolderScope.personal)
+    _configure_bootstrap_create(mock_db, actor, folder)
+    _configure_bootstrap_settings(monkeypatch)
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(_bootstrap_body(folder.id), uuid.uuid4(), mock_db, actor)
+
+    assert error.value.status_code == 400
+    assert not mock_db.add.called
+    assert not mock_db.commit.called
+
+
+def test_bootstrap_rejects_a_missing_folder_without_creating_anything(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    _configure_bootstrap_create(mock_db, actor, folder=None)
+    _configure_bootstrap_settings(monkeypatch)
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(_bootstrap_body(uuid.uuid4()), uuid.uuid4(), mock_db, actor)
+
+    assert error.value.status_code == 404
+    assert not mock_db.add.called
+    assert not mock_db.commit.called
+
+
+def test_bootstrap_replay_with_the_same_folder_returns_the_same_project(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    body = _bootstrap_body(uuid.uuid4())
+    existing = MagicMock(request_fingerprint=automation_module._bootstrap_fingerprint(body))
+    project = MagicMock(id=uuid.uuid4())
+    project.name = body.name
+    project.project_folder_id = body.folder_id
+    token = MagicMock(id=body.token_id, expires_at="2026-09-07T00:00:00Z")
+    mock_db.first.side_effect = [existing, project, token]
+    _configure_bootstrap_settings(monkeypatch)
+
+    response = automation_module.bootstrap_project(body, uuid.uuid4(), mock_db, actor)
+
+    assert response.project_id == project.id
+    assert response.project_folder_id == body.folder_id
+    assert not mock_db.add.called
+    assert not mock_db.commit.called
+
+
+def test_bootstrap_rejects_the_same_key_with_a_different_folder(mock_db, monkeypatch):
+    actor = _bootstrap_actor()
+    first = _bootstrap_body(uuid.uuid4())
+    retry = first.model_copy(update={"folder_id": uuid.uuid4()})
+    mock_db.first.return_value = MagicMock(request_fingerprint=automation_module._bootstrap_fingerprint(first))
+    _configure_bootstrap_settings(monkeypatch)
+
+    with pytest.raises(HTTPException) as error:
+        automation_module.bootstrap_project(retry, uuid.uuid4(), mock_db, actor)
+
+    assert error.value.status_code == 409
+    assert not mock_db.add.called

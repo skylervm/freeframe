@@ -11,6 +11,7 @@ class BootstrapProjectCreate(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     token_id: uuid.UUID
     token_secret_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    folder_id: uuid.UUID | None = None
 
 
 class BootstrapProjectAdopt(BaseModel):
@@ -23,6 +24,8 @@ class BootstrapProjectResponse(BaseModel):
     project_name: str
     token_id: uuid.UUID
     token_expires_at: datetime
+    # Where the project landed; lets a client confirm a requested folder took effect.
+    project_folder_id: uuid.UUID | None = None
 
 
 class BootstrapTokenRenewal(BaseModel):
