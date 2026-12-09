@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { cn, formatBytes } from "@/lib/utils";
 import { api } from "@/lib/api";
+import { sortNewestFirst } from "@/lib/newest-first";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ProjectCard } from "@/components/projects/project-card";
@@ -237,10 +238,16 @@ export default function ProjectsPage() {
   });
 
   const {
-    data: projects,
+    data: projectData,
     isLoading,
     mutate,
   } = useSWR<Project[]>("/projects", () => api.get<Project[]>("/projects"));
+
+  // Every section and folder filters this list, so they all show newest first.
+  const projects = React.useMemo(
+    () => (projectData ? sortNewestFirst(projectData) : undefined),
+    [projectData],
+  );
 
   const myProjects = React.useMemo(
     () => (projects ?? []).filter((p) => p.created_by === user?.id),

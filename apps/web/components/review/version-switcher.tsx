@@ -41,15 +41,21 @@ export const versionStatusConfig: Record<
 interface VersionSwitcherProps {
   versions: AssetVersion[]
   className?: string
+  /** List the newest version at the top of the menu. */
+  newestFirst?: boolean
 }
 
-export function VersionSwitcher({ versions, className }: VersionSwitcherProps) {
+export function VersionSwitcher({ versions, className, newestFirst = false }: VersionSwitcherProps) {
   const currentVersion = useReviewStore((s) => s.currentVersion)
   const setCurrentVersion = useReviewStore((s) => s.setCurrentVersion)
 
   const sorted = React.useMemo(
     () => [...versions].sort((a, b) => a.version_number - b.version_number),
     [versions],
+  )
+  const menuVersions = React.useMemo(
+    () => (newestFirst ? [...sorted].reverse() : sorted),
+    [sorted, newestFirst],
   )
 
   if (sorted.length === 0) return null
@@ -90,7 +96,7 @@ export function VersionSwitcher({ versions, className }: VersionSwitcherProps) {
               sideOffset={6}
               className="z-[100] min-w-[160px] rounded-xl border border-border bg-bg-elevated shadow-2xl py-1.5 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95"
             >
-              {sorted.map((version) => {
+              {menuVersions.map((version) => {
                 const isActive = currentVersion?.id === version.id
                 const statusCfg = versionStatusConfig[version.processing_status]
                 const isDisabled =
